@@ -19,6 +19,7 @@ Payments are executed by a simulated provider and recorded locally; nothing is c
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import math
 import os
@@ -29,6 +30,7 @@ import time
 import traceback
 from collections import Counter, deque
 from collections.abc import Callable, Iterator
+from contextlib import ExitStack
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
@@ -1006,6 +1008,45 @@ class _StdioSession:
         return "cancel"  # the client went away
 
 
+_catalog_home = ExitStack()  # keeps the snapshot home active for this command
+
+
+def read_catalog(path: Path, data: bytes | None = None) -> dict[str, dict[str, Any]]:
+    """Read a custom catalog through the shared local CSV reader."""
+    from mcp_server import sources
+
+    products = sources.local(path, data=data)
+    if not products:
+        raise ValueError("catalog is empty")
+    return products
+
+
+def _apply_catalog(path_text: str) -> None:
+    path = Path(path_text).expanduser().resolve()
+    try:
+        data = path.read_bytes()
+        products = read_catalog(path, data)
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
+        raise SystemExit(f'--catalog: {exc}') from None
+    digest = hashlib.sha256(os.fsencode(path) + b'\0' + data).hexdigest()
+    base = Path(os.environ.get('SELLABLE_HOME') or Path.home() / '.sellable')
+    _catalog_home.enter_context(store.use_home(base / "snapshots" / digest))
+    CATALOG.clear()
+    CATALOG.update(products)
+
+
+def _extract_catalog(argv: list[str]) -> list[str]:
+    argv = list(argv)
+    start = 2 if argv[:2] == ['mission', 'new'] else 1 if argv[:1] == ['serve'] else 0
+    if (start or argv[:1] == ['--catalog']) and '--catalog' in argv[start:]:
+        index = argv.index('--catalog', start)
+        if len(argv) <= index + 1:
+            raise SystemExit('--catalog requires a CSV path')
+        _apply_catalog(argv[index + 1])
+        del argv[index:index + 2]
+    return argv
+
+
 def serve() -> None:
     _StdioSession().run()
 
@@ -1015,7 +1056,7 @@ def main() -> None:
     for stream in (sys.stdin, sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8")
-    argv = sys.argv[1:]
+    argv = _extract_catalog(sys.argv[1:])
     if len(argv) > 1 and argv[0] == "serve":
         import argparse
         ap = argparse.ArgumentParser(prog="sellable-mcp serve")
