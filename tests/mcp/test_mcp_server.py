@@ -2307,14 +2307,17 @@ def test_mcp_tools_still_refuse_blank_and_unknown_ids(setup, blank):
     sku = cheapest(c, "books")
 
     bad_prop = c.tool("propose_purchase", mission_id=blank, items=[{"sku": sku, "qty": 1}])
-    assert bad_prop["decision"] == "REJECT" and bad_prop["rule_id"] == "UNKNOWN_MISSION"
+    assert bad_prop == {
+        "decision": "REJECT", "rule_id": "INVALID_BASKET", "reason": "mission_id must not be blank.",
+    }
     assert c.tool("place_order", approval_id=blank) == {
         "status": "REFUSED", "reason": "unknown approval_id",
     }
-    assert c.tool("get_order", order_id=blank) == {"error": "unknown order "}
+    assert c.tool("get_order", order_id=blank) == {"error": "order_id must not be blank."}
 
     unknown_prop = c.tool("propose_purchase", mission_id=" m_missing ", items=[{"sku": sku, "qty": 1}])
     assert unknown_prop["decision"] == "REJECT"
+    assert unknown_prop["rule_id"] == "UNKNOWN_MISSION"
     assert unknown_prop["reason"] == "no signed mission m_missing"
     assert c.tool("place_order", approval_id=" apv_missing ") == {
         "status": "REFUSED", "reason": "unknown approval_id",
@@ -2712,3 +2715,26 @@ def test_confirmation_flow_passes_cleaned_arguments_to_both_invocations(tmp_path
         {"limit": 4, "limit_type": int},
         {"limit": 4, "limit_type": int},
     ]
+
+
+def test_invalid_ids_through_tools_call(tmp_path):
+    from mcp_server import store
+
+    with store.use_home(tmp_path):
+        before = store.approvals()
+        for value in ("", "   ", "\t\n", 42):
+            for tool, field in (("get_order", "order_id"), ("list_orders", "mission_id")):
+                result = _call_mcp(tool, {field: value})["result"]
+                assert result["isError"] is True
+                assert field in result["content"][0]["text"]
+
+            proposal = _call_mcp("propose_purchase", {
+                "mission_id": value, "items": [{"sku": "BOOK-001", "qty": 1}],
+            })["result"]["structuredContent"]
+            assert proposal["decision"] == "REJECT"
+            assert "mission_id" in proposal["reason"]
+            assert store.approvals() == before
+
+        unknown = _call_mcp("get_order", {"order_id": "ord_missing"})["result"]
+        assert unknown["structuredContent"] == {"error": "unknown order ord_missing"}
+        assert _call_mcp("list_orders", {})["result"]["structuredContent"] == {"orders": []}
